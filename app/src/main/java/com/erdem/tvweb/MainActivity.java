@@ -64,6 +64,7 @@ public class MainActivity extends Activity {
     private HorizontalScrollView tabBar;
     private LinearLayout tabStrip;
     private View customView;
+    private View ctxMenu;                            // sağ tuş menüsü
     private WebChromeClient.CustomViewCallback customCallback;
     private String navJs = "";
     private String defaultUa;
@@ -77,6 +78,8 @@ public class MainActivity extends Activity {
     private float mouseX = -1, mouseY = -1;
     private boolean rightHeld = false;
     private boolean rightLongFired = false;
+    private boolean skipUntilUp = false;
+    private boolean swallowRight = false;            // menüyü kapatan sağ tık "geri" sayılmasın
 
     // ================================================================ başlangıç
 
@@ -232,26 +235,95 @@ public class MainActivity extends Activity {
         refreshTabBar();
     }
 
-    /** Sağ tuş basılı tutulunca: imlecin altındaki linki, link yoksa ana sayfayı yeni sekmede aç. */
-    private void openNewTabAtPointer() {
-        final String home = prefs.getString(KEY_URL, null);
-        if (mouseX < 0 || web == null) {
-            newTab(home);
-            showTabBarBriefly();
-            return;
-        }
+    /** Sağ tuş basılı tutulunca: imlecin altındaki linki bul, küçük bir menü göster. */
+    private void showContextAtPointer() {
+        if (web == null) return;
+        final float px = mouseX < 0 ? web.getWidth() / 2f : mouseX;
+        final float py = mouseY < 0 ? web.getHeight() / 2f : mouseY;
         String js = "(function(x,y,w){var f=window.innerWidth/w;"
                 + "var el=document.elementFromPoint(x*f,y*f);"
                 + "var a=el&&el.closest&&el.closest('a[href]');"
-                + "return a?a.href:'';})(" + mouseX + "," + mouseY + "," + web.getWidth() + ")";
+                + "return a?a.href:'';})(" + px + "," + py + "," + web.getWidth() + ")";
         web.evaluateJavascript(js, new ValueCallback<String>() {
             @Override
             public void onReceiveValue(String value) {
                 String link = unquote(value);
-                newTab(link.startsWith("http") ? link : home);
-                showTabBarBriefly();
+                showContextMenu(link.startsWith("http") ? link : null, px, py);
             }
         });
+    }
+
+    private void showContextMenu(final String link, float x, float y) {
+        hideContextMenu();
+        LinearLayout menu = new LinearLayout(this);
+        menu.setOrientation(LinearLayout.VERTICAL);
+        menu.setPadding(dp(4), dp(4), dp(4), dp(4));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(8));
+        bg.setColor(0xF2202020);
+        bg.setStroke(dp(1), 0xFF555555);
+        menu.setBackground(bg);
+        menu.setClickable(true);
+
+        if (link != null) {
+            addMenuItem(menu, "Yeni sekmede aç", new Runnable() {
+                @Override
+                public void run() {
+                    newTab(link);
+                    showTabBarBriefly();
+                }
+            });
+        } else {
+            addMenuItem(menu, "Yeni sekme", new Runnable() {
+                @Override
+                public void run() {
+                    newTab(prefs.getString(KEY_URL, null));
+                    showTabBarBriefly();
+                }
+            });
+        }
+
+        menu.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
+        int w = menu.getMeasuredWidth(), h = menu.getMeasuredHeight();
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
+        lp.leftMargin = (int) Math.max(0, Math.min(x, root.getWidth() - w - dp(4)));
+        lp.topMargin = (int) Math.max(0, Math.min(y, root.getHeight() - h - dp(4)));
+        root.addView(menu, lp);
+        menu.bringToFront();
+        ctxMenu = menu;
+    }
+
+    private void addMenuItem(LinearLayout menu, String text, final Runnable action) {
+        TextView item = new TextView(this);
+        item.setText(text);
+        item.setTextColor(Color.WHITE);
+        item.setTextSize(15);
+        item.setPadding(dp(16), dp(10), dp(24), dp(10));
+        item.setFocusable(true);
+        item.setBackground(getDrawable(android.R.drawable.list_selector_background));
+        item.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hideContextMenu();
+                action.run();
+            }
+        });
+        menu.addView(item);
+    }
+
+    private void hideContextMenu() {
+        if (ctxMenu != null) {
+            root.removeView(ctxMenu);
+            ctxMenu = null;
+        }
+    }
+
+    private boolean isInside(View v, MotionEvent e) {
+        int[] loc = new int[2];
+        v.getLocationOnScreen(loc);
+        float rx = e.getRawX(), ry = e.getRawY();
+        return rx >= loc[0] && rx <= loc[0] + v.getWidth() && ry >= loc[1] && ry <= loc[1] + v.getHeight();
     }
 
     private static String unquote(String v) {
@@ -400,7 +472,7 @@ public class MainActivity extends Activity {
         public void run() {
             if (!rightHeld) return;
             rightLongFired = true;
-            openNewTabAtPointer();
+            showContextAtPointer();
         }
     };
 
@@ -421,6 +493,12 @@ public class MainActivity extends Activity {
     /** Sağ tuşu biz yönetiyoruz; sisteme ya da sayfaya gitmesin. @return true if consumed */
     private boolean handleRightButton(MotionEvent e) {
         if (!isMouse(e)) return false;
+        if (swallowRight) {
+            int sa = e.getActionMasked();
+            if (sa == MotionEvent.ACTION_BUTTON_RELEASE || sa == MotionEvent.ACTION_UP) swallowRight = false;
+            if (sa == MotionEvent.ACTION_BUTTON_PRESS || sa == MotionEvent.ACTION_BUTTON_RELEASE
+                    || sa == MotionEvent.ACTION_DOWN || sa == MotionEvent.ACTION_UP) return true;
+        }
         boolean secondary = (e.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0;
         int a = e.getActionMasked();
         if (a == MotionEvent.ACTION_BUTTON_PRESS && e.getActionButton() == MotionEvent.BUTTON_SECONDARY) {
@@ -449,6 +527,17 @@ public class MainActivity extends Activity {
     @Override
     public boolean dispatchTouchEvent(MotionEvent e) {
         trackMouse(e);
+        // Menü açıkken dışarı tıklanırsa sadece menüyü kapat
+        if (ctxMenu != null && e.getActionMasked() == MotionEvent.ACTION_DOWN && !isInside(ctxMenu, e)) {
+            hideContextMenu();
+            skipUntilUp = true;
+            swallowRight = (e.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0;
+            return true;
+        }
+        if (skipUntilUp) {
+            if (e.getActionMasked() == MotionEvent.ACTION_UP || e.getActionMasked() == MotionEvent.ACTION_CANCEL) skipUntilUp = false;
+            return true;
+        }
         if (handleRightButton(e)) return true;
         return super.dispatchTouchEvent(e);
     }
@@ -513,7 +602,9 @@ public class MainActivity extends Activity {
     }
 
     private void handleBack() {
-        if (tabBar.getVisibility() == View.VISIBLE) {
+        if (ctxMenu != null) {
+            hideContextMenu();
+        } else if (tabBar.getVisibility() == View.VISIBLE) {
             hideTabBar();
         } else if (cursorMode) {
             setCursorMode(false);
