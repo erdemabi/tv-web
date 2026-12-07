@@ -3,14 +3,21 @@ package com.erdem.tvweb;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputType;
+import android.text.TextUtils;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -19,7 +26,9 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
+import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -27,10 +36,15 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.List;
 
 public class MainActivity extends Activity {
 
@@ -39,20 +53,32 @@ public class MainActivity extends Activity {
     private static final String KEY_DESKTOP = "desktop";
     private static final String DESKTOP_UA =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+    private static final int MAX_TABS = 6;          // 2GB RAM: her sekme ayrı bir WebView
+    private static final long RIGHT_HOLD_MS = 500;
 
     private SharedPreferences prefs;
     private FrameLayout root;
-    private WebView web;
-    private CursorView cursor;
+    private final List<WebView> tabs = new ArrayList<>();
+    private WebView web;                             // aktif sekme
+    private CursorView cursor;                       // sadece kumandayla imleç modunda
+    private HorizontalScrollView tabBar;
+    private LinearLayout tabStrip;
     private View customView;
     private WebChromeClient.CustomViewCallback customCallback;
     private String navJs = "";
     private String defaultUa;
 
+    private final Handler ui = new Handler(Looper.getMainLooper());
     private boolean cursorMode = false;
     private boolean menuOpenedByLongPress = false;
     private long backDownAt = 0;
     private long touchDownAt = 0;
+
+    private float mouseX = -1, mouseY = -1;
+    private boolean rightHeld = false;
+    private boolean rightLongFired = false;
+
+    // ================================================================ başlangıç
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -63,25 +89,19 @@ public class MainActivity extends Activity {
 
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         navJs = readAsset("spatnav.js");
+        CookieManager.getInstance().setAcceptCookie(true);
 
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
-        web = new WebView(this);
-        root.addView(web, match());
         cursor = new CursorView(this);
         cursor.setVisibility(View.GONE);
         root.addView(cursor, match());
+        buildTabBar();
         setContentView(root);
 
-        setupWebView();
-
         String url = prefs.getString(KEY_URL, null);
-        if (url == null) {
-            askUrl(true);
-        } else {
-            web.loadUrl(url);
-        }
-        web.requestFocus();
+        newTab(url);
+        if (url == null) askUrl(true);
     }
 
     private static FrameLayout.LayoutParams match() {
@@ -89,25 +109,36 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT);
     }
 
-    private void setupWebView() {
-        WebSettings s = web.getSettings();
+    private int dp(float v) {
+        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
+                getResources().getDisplayMetrics());
+    }
+
+    // ================================================================ sekmeler
+
+    private WebView createWebView() {
+        WebView w = new WebView(this);
+        WebSettings s = w.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
-        s.setSupportMultipleWindows(false);          // target=_blank aynı ekranda açılır
+        s.setSupportMultipleWindows(false);               // target=_blank aynı sekmede açılır
         s.setJavaScriptCanOpenWindowsAutomatically(false); // pop-up pencereleri engelle
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
-        defaultUa = s.getUserAgentString();
-        applyUserAgent();
+        if (defaultUa == null) defaultUa = s.getUserAgentString();
+        s.setUserAgentString(prefs.getBoolean(KEY_DESKTOP, false) ? DESKTOP_UA : defaultUa);
 
-        web.setFocusable(true);
-        web.setFocusableInTouchMode(true);
-        web.addJavascriptInterface(new Bridge(), "TVBridge");
+        // Girişlerin kalıcı olması için çerezler (Google ile giriş gibi üçüncü taraf girişler dahil)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(w, true);
 
-        web.setWebViewClient(new WebViewClient() {
+        w.setFocusable(true);
+        w.setFocusableInTouchMode(true);
+        w.addJavascriptInterface(new Bridge(), "TVBridge");
+
+        w.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 return blockNonHttp(request.getUrl());
@@ -122,10 +153,17 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 view.evaluateJavascript(navJs, null);
+                CookieManager.getInstance().flush();
+                refreshTabBar();
             }
         });
 
-        web.setWebChromeClient(new WebChromeClient() {
+        w.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onReceivedTitle(WebView view, String title) {
+                refreshTabBar();
+            }
+
             @Override
             public void onShowCustomView(View view, CustomViewCallback callback) {
                 if (customView != null) {
@@ -136,6 +174,7 @@ public class MainActivity extends Activity {
                 customCallback = callback;
                 root.addView(view, 1, match());
                 web.setVisibility(View.GONE);
+                hideTabBar();
                 cursor.bringToFront();
                 view.requestFocus();
             }
@@ -145,59 +184,288 @@ public class MainActivity extends Activity {
                 removeCustomView();
             }
         });
+        return w;
     }
 
-    /** http/https dışındaki adresleri (intent://, market:// vb. yönlendirmeler) açma. */
-    private boolean blockNonHttp(Uri uri) {
-        String scheme = uri.getScheme();
-        return !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme));
+    private void newTab(String url) {
+        if (tabs.size() >= MAX_TABS) {
+            Toast.makeText(this, "En fazla " + MAX_TABS + " sekme açılabilir", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        WebView w = createWebView();
+        tabs.add(w);
+        switchTo(w);
+        if (url != null) w.loadUrl(url);
     }
 
-    private void applyUserAgent() {
-        boolean desktop = prefs.getBoolean(KEY_DESKTOP, false);
-        web.getSettings().setUserAgentString(desktop ? DESKTOP_UA : defaultUa);
+    private void switchTo(WebView w) {
+        if (customView != null) {
+            if (customCallback != null) customCallback.onCustomViewHidden();
+            removeCustomView();
+        }
+        if (web != null && web != w) {
+            web.onPause();
+            root.removeView(web);
+        }
+        web = w;
+        if (w.getParent() == null) root.addView(w, 0, match());
+        w.setVisibility(View.VISIBLE);
+        w.onResume();
+        w.requestFocus();
+        refreshTabBar();
     }
 
-    // ---------------------------------------------------------------- mouse
+    private void closeTab(WebView w) {
+        int i = tabs.indexOf(w);
+        if (i < 0) return;
+        tabs.remove(i);
+        if (w == web) {
+            root.removeView(w);
+            web = null;
+            if (tabs.isEmpty()) {
+                newTab(prefs.getString(KEY_URL, null));
+            } else {
+                switchTo(tabs.get(Math.max(0, i - 1)));
+            }
+        }
+        w.destroy();
+        refreshTabBar();
+    }
 
-    // Some TV boxes hide the system mouse pointer inside apps, so draw our own.
-    private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
-    private final Runnable hideMousePointer = new Runnable() {
+    /** Sağ tuş basılı tutulunca: imlecin altındaki linki, link yoksa ana sayfayı yeni sekmede aç. */
+    private void openNewTabAtPointer() {
+        final String home = prefs.getString(KEY_URL, null);
+        if (mouseX < 0 || web == null) {
+            newTab(home);
+            showTabBarBriefly();
+            return;
+        }
+        String js = "(function(x,y,w){var f=window.innerWidth/w;"
+                + "var el=document.elementFromPoint(x*f,y*f);"
+                + "var a=el&&el.closest&&el.closest('a[href]');"
+                + "return a?a.href:'';})(" + mouseX + "," + mouseY + "," + web.getWidth() + ")";
+        web.evaluateJavascript(js, new ValueCallback<String>() {
+            @Override
+            public void onReceiveValue(String value) {
+                String link = unquote(value);
+                newTab(link.startsWith("http") ? link : home);
+                showTabBarBriefly();
+            }
+        });
+    }
+
+    private static String unquote(String v) {
+        if (v == null || v.equals("null")) return "";
+        if (v.length() >= 2 && v.startsWith("\"") && v.endsWith("\"")) v = v.substring(1, v.length() - 1);
+        return v.replace("\\u0026", "&").replace("\\/", "/").replace("\\\"", "\"");
+    }
+
+    // ================================================================ sekme çubuğu
+
+    private void buildTabBar() {
+        tabStrip = new LinearLayout(this);
+        tabStrip.setOrientation(LinearLayout.HORIZONTAL);
+        tabStrip.setPadding(dp(6), dp(4), dp(6), dp(4));
+
+        tabBar = new HorizontalScrollView(this);
+        tabBar.setHorizontalScrollBarEnabled(false);
+        tabBar.setBackgroundColor(0xE6111111);
+        tabBar.addView(tabStrip);
+        tabBar.setVisibility(View.GONE);
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44), Gravity.TOP);
+        root.addView(tabBar, lp);
+    }
+
+    private void refreshTabBar() {
+        if (tabStrip == null) return;
+        tabStrip.removeAllViews();
+        for (final WebView w : tabs) {
+            LinearLayout chip = new LinearLayout(this);
+            chip.setOrientation(LinearLayout.HORIZONTAL);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setPadding(dp(10), 0, dp(4), 0);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(6));
+            bg.setColor(w == web ? 0xFF3A3A3A : 0xFF1E1E1E);
+            if (w == web) bg.setStroke(dp(2), 0xFFFFCC00);
+            chip.setBackground(bg);
+            chip.setFocusable(true);
+            chip.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    switchTo(w);
+                }
+            });
+
+            TextView title = new TextView(this);
+            String t = w.getTitle();
+            if (t == null || t.isEmpty()) t = w.getUrl() != null ? Uri.parse(w.getUrl()).getHost() : "Yeni sekme";
+            title.setText(t);
+            title.setTextColor(Color.WHITE);
+            title.setTextSize(13);
+            title.setSingleLine(true);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            title.setMaxWidth(dp(220));
+            chip.addView(title);
+
+            TextView close = new TextView(this);
+            close.setText("  ✕ ");
+            close.setTextColor(0xFFBBBBBB);
+            close.setTextSize(14);
+            close.setPadding(dp(6), dp(6), dp(6), dp(6));
+            close.setFocusable(true);
+            close.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    closeTab(w);
+                }
+            });
+            chip.addView(close);
+
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            lp.rightMargin = dp(6);
+            tabStrip.addView(chip, lp);
+        }
+
+        TextView plus = new TextView(this);
+        plus.setText("  +  ");
+        plus.setTextColor(Color.WHITE);
+        plus.setTextSize(18);
+        plus.setGravity(Gravity.CENTER);
+        plus.setFocusable(true);
+        plus.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                newTab(prefs.getString(KEY_URL, null));
+            }
+        });
+        tabStrip.addView(plus, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private final Runnable hideTabBarRunnable = new Runnable() {
         @Override
         public void run() {
-            if (!cursorMode) cursor.setVisibility(View.GONE);
+            hideTabBar();
         }
     };
 
-    private void trackMouse(MotionEvent e) {
-        if (!e.isFromSource(InputDevice.SOURCE_MOUSE)) return;
-        cursor.setPos(e.getX(), e.getY());
-        if (cursor.getVisibility() != View.VISIBLE) {
-            cursor.setVisibility(View.VISIBLE);
-            cursor.bringToFront();
+    private void showTabBar() {
+        if (customView != null) return;
+        ui.removeCallbacks(hideTabBarRunnable);
+        if (tabBar.getVisibility() != View.VISIBLE) {
+            refreshTabBar();
+            tabBar.setVisibility(View.VISIBLE);
+            tabBar.bringToFront();
         }
-        ui.removeCallbacks(hideMousePointer);
-        ui.postDelayed(hideMousePointer, 4000);
+    }
+
+    private void showTabBarBriefly() {
+        showTabBar();
+        ui.postDelayed(hideTabBarRunnable, 2000);
+    }
+
+    private void hideTabBar() {
+        ui.removeCallbacks(hideTabBarRunnable);
+        if (tabBar != null) tabBar.setVisibility(View.GONE);
+    }
+
+    // ================================================================ mouse
+
+    private static boolean isMouse(MotionEvent e) {
+        return e.isFromSource(InputDevice.SOURCE_MOUSE);
+    }
+
+    private static boolean isMouseKey(KeyEvent e) {
+        return (e.getSource() & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE;
+    }
+
+    private void trackMouse(MotionEvent e) {
+        if (!isMouse(e)) return;
+        mouseX = e.getX();
+        mouseY = e.getY();
+        if (mouseY <= dp(6)) {
+            showTabBar();
+        } else if (tabBar.getVisibility() == View.VISIBLE && mouseY > tabBar.getHeight() + dp(30)) {
+            ui.removeCallbacks(hideTabBarRunnable);
+            ui.postDelayed(hideTabBarRunnable, 300);
+        }
+    }
+
+    private final Runnable rightLongPress = new Runnable() {
+        @Override
+        public void run() {
+            if (!rightHeld) return;
+            rightLongFired = true;
+            openNewTabAtPointer();
+        }
+    };
+
+    private void rightDown() {
+        if (rightHeld) return;
+        rightHeld = true;
+        rightLongFired = false;
+        ui.postDelayed(rightLongPress, RIGHT_HOLD_MS);
+    }
+
+    private void rightUp() {
+        if (!rightHeld) return;
+        rightHeld = false;
+        ui.removeCallbacks(rightLongPress);
+        if (!rightLongFired) handleBack();   // kısa sağ tık eskisi gibi "geri"
+    }
+
+    /** Sağ tuşu biz yönetiyoruz; sisteme ya da sayfaya gitmesin. @return true if consumed */
+    private boolean handleRightButton(MotionEvent e) {
+        if (!isMouse(e)) return false;
+        boolean secondary = (e.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0;
+        int a = e.getActionMasked();
+        if (a == MotionEvent.ACTION_BUTTON_PRESS && e.getActionButton() == MotionEvent.BUTTON_SECONDARY) {
+            rightDown();
+            return true;
+        }
+        if (a == MotionEvent.ACTION_BUTTON_RELEASE && e.getActionButton() == MotionEvent.BUTTON_SECONDARY) {
+            rightUp();
+            return true;
+        }
+        if (secondary || rightHeld) {
+            if (a == MotionEvent.ACTION_DOWN && secondary) rightDown();
+            if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) rightUp();
+            return true;
+        }
+        return false;
     }
 
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent e) {
         trackMouse(e);
+        if (handleRightButton(e)) return true;
         return super.dispatchGenericMotionEvent(e);
     }
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent e) {
         trackMouse(e);
+        if (handleRightButton(e)) return true;
         return super.dispatchTouchEvent(e);
     }
 
-    // ---------------------------------------------------------------- tuşlar
+    // ================================================================ tuşlar
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
         int code = e.getKeyCode();
         int action = e.getAction();
+
+        // Bazı kutular mouse sağ tuşunu doğrudan GERİ tuşu olarak gönderir.
+        if (code == KeyEvent.KEYCODE_BACK && isMouseKey(e)) {
+            if (action == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) rightDown();
+            else if (action == KeyEvent.ACTION_UP) rightUp();
+            return true;
+        }
 
         if (code == KeyEvent.KEYCODE_MENU) {
             if (action == KeyEvent.ACTION_UP) showMenu();
@@ -225,7 +493,7 @@ public class MainActivity extends Activity {
 
         if (cursorMode && handleCursorKey(e)) return true;
 
-        // Tam ekran video (sayfanın kendi videosu): sağ/sol 10 sn sarar, OK durdurur/oynatır
+        // Tam ekran video: sağ/sol 10 sn sarar, OK durdurur/oynatır
         if (customView != null && !cursorMode && action == KeyEvent.ACTION_DOWN) {
             String cmd = null;
             if (code == KeyEvent.KEYCODE_DPAD_LEFT) cmd = "left";
@@ -245,13 +513,17 @@ public class MainActivity extends Activity {
     }
 
     private void handleBack() {
-        if (cursorMode) {
+        if (tabBar.getVisibility() == View.VISIBLE) {
+            hideTabBar();
+        } else if (cursorMode) {
             setCursorMode(false);
         } else if (customView != null) {
             if (customCallback != null) customCallback.onCustomViewHidden();
             removeCustomView();
-        } else if (web.canGoBack()) {
+        } else if (web != null && web.canGoBack()) {
             web.goBack();
+        } else if (tabs.size() > 1) {
+            closeTab(web);
         } else {
             showMenu();
         }
@@ -262,11 +534,13 @@ public class MainActivity extends Activity {
         root.removeView(customView);
         customView = null;
         customCallback = null;
-        web.setVisibility(View.VISIBLE);
-        web.requestFocus();
+        if (web != null) {
+            web.setVisibility(View.VISIBLE);
+            web.requestFocus();
+        }
     }
 
-    // ---------------------------------------------------------------- imleç modu
+    // ================================================================ kumandayla imleç modu
 
     private boolean handleCursorKey(KeyEvent e) {
         int code = e.getKeyCode();
@@ -330,13 +604,16 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---------------------------------------------------------------- menü ve adres
+    // ================================================================ menü ve adres
 
     private void showMenu() {
         final boolean desktop = prefs.getBoolean(KEY_DESKTOP, false);
         String[] items = {
                 "Ana sayfa",
                 "Yenile",
+                "Yeni sekme",
+                "Sekmeler (" + tabs.size() + ")",
+                "Bu sekmeyi kapat",
                 "Adresi değiştir",
                 cursorMode ? "İmleç modunu kapat" : "İmleç modunu aç",
                 desktop ? "Mobil görünüme geç" : "Masaüstü görünümüne geç",
@@ -344,21 +621,45 @@ public class MainActivity extends Activity {
         };
         new AlertDialog.Builder(this)
                 .setTitle("Menü")
-                .setItems(items, new android.content.DialogInterface.OnClickListener() {
+                .setItems(items, new DialogInterface.OnClickListener() {
                     @Override
-                    public void onClick(android.content.DialogInterface d, int which) {
-                    switch (which) {
-                        case 0: loadHome(); break;
-                        case 1: web.reload(); break;
-                        case 2: askUrl(false); break;
-                        case 3: setCursorMode(!cursorMode); break;
-                        case 4:
-                            prefs.edit().putBoolean(KEY_DESKTOP, !desktop).apply();
-                            applyUserAgent();
-                            web.reload();
-                            break;
-                        case 5: finish(); break;
+                    public void onClick(DialogInterface d, int which) {
+                        switch (which) {
+                            case 0: loadHome(); break;
+                            case 1: web.reload(); break;
+                            case 2: newTab(prefs.getString(KEY_URL, null)); break;
+                            case 3: showTabList(); break;
+                            case 4: closeTab(web); break;
+                            case 5: askUrl(false); break;
+                            case 6: setCursorMode(!cursorMode); break;
+                            case 7:
+                                prefs.edit().putBoolean(KEY_DESKTOP, !desktop).apply();
+                                String ua = !desktop ? DESKTOP_UA : defaultUa;
+                                for (WebView w : tabs) w.getSettings().setUserAgentString(ua);
+                                web.reload();
+                                break;
+                            case 8: finish(); break;
+                        }
                     }
+                })
+                .show();
+    }
+
+    private void showTabList() {
+        final List<WebView> snapshot = new ArrayList<>(tabs);
+        String[] names = new String[snapshot.size()];
+        for (int i = 0; i < snapshot.size(); i++) {
+            WebView w = snapshot.get(i);
+            String t = w.getTitle();
+            if (t == null || t.isEmpty()) t = w.getUrl() != null ? w.getUrl() : "Yeni sekme";
+            names[i] = (w == web ? "● " : "   ") + t;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Sekmeler")
+                .setItems(names, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        switchTo(snapshot.get(which));
                     }
                 })
                 .show();
@@ -381,23 +682,23 @@ public class MainActivity extends Activity {
         AlertDialog dlg = new AlertDialog.Builder(this)
                 .setTitle("Açılışta girilecek adres")
                 .setView(input)
-                .setPositiveButton("Kaydet", new android.content.DialogInterface.OnClickListener() {
+                .setPositiveButton("Kaydet", new DialogInterface.OnClickListener() {
                     @Override
-                    public void onClick(android.content.DialogInterface d, int w) {
-                    String url = normalize(input.getText().toString());
-                    if (url == null) {
-                        Toast.makeText(MainActivity.this, "Geçerli bir adres yaz", Toast.LENGTH_SHORT).show();
-                        askUrl(firstRun);
-                        return;
-                    }
-                    prefs.edit().putString(KEY_URL, url).apply();
-                    web.clearHistory();
-                    web.loadUrl(url);
+                    public void onClick(DialogInterface d, int w) {
+                        String url = normalize(input.getText().toString());
+                        if (url == null) {
+                            Toast.makeText(MainActivity.this, "Geçerli bir adres yaz", Toast.LENGTH_SHORT).show();
+                            askUrl(firstRun);
+                            return;
+                        }
+                        prefs.edit().putString(KEY_URL, url).apply();
+                        web.clearHistory();
+                        web.loadUrl(url);
                     }
                 })
-                .setNegativeButton("Vazgeç", new android.content.DialogInterface.OnClickListener() {
+                .setNegativeButton("Vazgeç", new DialogInterface.OnClickListener() {
                     @Override
-                    public void onClick(android.content.DialogInterface d, int w) {
+                    public void onClick(DialogInterface d, int w) {
                         if (firstRun && prefs.getString(KEY_URL, null) == null) finish();
                     }
                 })
@@ -414,26 +715,41 @@ public class MainActivity extends Activity {
         return s;
     }
 
-    // ---------------------------------------------------------------- yaşam döngüsü
+    /** http/https dışındaki adresleri (intent://, market:// vb. yönlendirmeler) açma. */
+    private boolean blockNonHttp(Uri uri) {
+        String scheme = uri.getScheme();
+        return !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme));
+    }
+
+    // ================================================================ yaşam döngüsü
 
     @Override
     protected void onPause() {
         super.onPause();
-        web.onPause();
+        if (web != null) web.onPause();
+        CookieManager.getInstance().flush();   // girişler diske yazılsın
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        CookieManager.getInstance().flush();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        web.onResume();
+        if (web != null) web.onResume();
     }
 
     @Override
     protected void onDestroy() {
-        if (web != null) {
-            root.removeView(web);
-            web.destroy();
+        CookieManager.getInstance().flush();
+        for (WebView w : tabs) {
+            root.removeView(w);
+            w.destroy();
         }
+        tabs.clear();
         super.onDestroy();
     }
 
@@ -449,7 +765,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---------------------------------------------------------------- imleç çizimi
+    // ================================================================ imleç çizimi (kumanda modu)
 
     private static class CursorView extends View {
         float x, y;
