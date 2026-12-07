@@ -79,6 +79,10 @@ public class MainActivity extends Activity {
     private boolean rightHeld = false;
     private boolean rightLongFired = false;
     private boolean skipUntilUp = false;
+    private boolean middleHeld = false;
+    // Sağ tuş basılıyken ve menü açıkken o sekmede gezinmeyi engelle (sayfa yerinde kalsın)
+    private WebView navLockView;
+    private long navLockUntil = 0;
     private boolean swallowRight = false;            // menüyü kapatan sağ tık "geri" sayılmasın
 
     // ================================================================ başlangıç
@@ -144,13 +148,13 @@ public class MainActivity extends Activity {
         w.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return blockNonHttp(request.getUrl());
+                return isNavLocked(view) || blockNonHttp(request.getUrl());
             }
 
             @SuppressWarnings("deprecation")
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                return blockNonHttp(Uri.parse(url));
+                return isNavLocked(view) || blockNonHttp(Uri.parse(url));
             }
 
             @Override
@@ -317,6 +321,9 @@ public class MainActivity extends Activity {
             root.removeView(ctxMenu);
             ctxMenu = null;
         }
+        if (!rightHeld && navLockUntil > 0) {
+            navLockUntil = SystemClock.uptimeMillis() + 800;   // geç gelen tıklamalar da yutulsun
+        }
     }
 
     private boolean isInside(View v, MotionEvent e) {
@@ -480,6 +487,8 @@ public class MainActivity extends Activity {
         if (rightHeld) return;
         rightHeld = true;
         rightLongFired = false;
+        navLockView = web;
+        navLockUntil = SystemClock.uptimeMillis() + 60000;
         ui.postDelayed(rightLongPress, RIGHT_HOLD_MS);
     }
 
@@ -487,7 +496,10 @@ public class MainActivity extends Activity {
         if (!rightHeld) return;
         rightHeld = false;
         ui.removeCallbacks(rightLongPress);
-        if (!rightLongFired) handleBack();   // kısa sağ tık eskisi gibi "geri"
+        if (!rightLongFired) {
+            navLockUntil = 0;
+            handleBack();                    // kısa sağ tık eskisi gibi "geri"
+        }
     }
 
     /** Sağ tuşu biz yönetiyoruz; sisteme ya da sayfaya gitmesin. @return true if consumed */
@@ -531,6 +543,20 @@ public class MainActivity extends Activity {
     private boolean handleWheelTilt(MotionEvent e) {
         if (!isMouse(e)) return false;
         int a = e.getActionMasked();
+        // Tekerlek tıklaması: geri
+        if (a == MotionEvent.ACTION_BUTTON_PRESS && e.getActionButton() == MotionEvent.BUTTON_TERTIARY) {
+            if (ctxMenu != null) hideContextMenu(); else goBackPage();
+            return true;
+        }
+        if (a == MotionEvent.ACTION_BUTTON_RELEASE && e.getActionButton() == MotionEvent.BUTTON_TERTIARY) return true;
+        if ((e.getButtonState() & MotionEvent.BUTTON_TERTIARY) != 0 && a == MotionEvent.ACTION_DOWN) {
+            middleHeld = true;
+            return true;
+        }
+        if (middleHeld) {
+            if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) middleHeld = false;
+            if (a != MotionEvent.ACTION_HOVER_MOVE) return true;
+        }
         if (a == MotionEvent.ACTION_BUTTON_PRESS) {
             if (e.getActionButton() == MotionEvent.BUTTON_BACK) { goBackPage(); return true; }
             if (e.getActionButton() == MotionEvent.BUTTON_FORWARD) { goForwardPage(); return true; }
@@ -569,6 +595,7 @@ public class MainActivity extends Activity {
             if (e.getActionMasked() == MotionEvent.ACTION_UP || e.getActionMasked() == MotionEvent.ACTION_CANCEL) skipUntilUp = false;
             return true;
         }
+        if (handleWheelTilt(e)) return true;
         if (handleRightButton(e)) return true;
         return super.dispatchTouchEvent(e);
     }
@@ -840,6 +867,10 @@ public class MainActivity extends Activity {
         if (s.isEmpty() || s.equals("https://") || s.equals("http://")) return null;
         if (!s.startsWith("http://") && !s.startsWith("https://")) s = "https://" + s;
         return s;
+    }
+
+    private boolean isNavLocked(WebView v) {
+        return v == navLockView && SystemClock.uptimeMillis() < navLockUntil;
     }
 
     /** http/https dışındaki adresleri (intent://, market:// vb. yönlendirmeler) açma. */
