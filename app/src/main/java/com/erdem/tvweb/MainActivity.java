@@ -158,6 +158,40 @@ public class MainActivity extends Activity {
         web.getSettings().setUserAgentString(desktop ? DESKTOP_UA : defaultUa);
     }
 
+    // ---------------------------------------------------------------- mouse
+
+    // Some TV boxes hide the system mouse pointer inside apps, so draw our own.
+    private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable hideMousePointer = new Runnable() {
+        @Override
+        public void run() {
+            if (!cursorMode) cursor.setVisibility(View.GONE);
+        }
+    };
+
+    private void trackMouse(MotionEvent e) {
+        if (!e.isFromSource(InputDevice.SOURCE_MOUSE)) return;
+        cursor.setPos(e.getX(), e.getY());
+        if (cursor.getVisibility() != View.VISIBLE) {
+            cursor.setVisibility(View.VISIBLE);
+            cursor.bringToFront();
+        }
+        ui.removeCallbacks(hideMousePointer);
+        ui.postDelayed(hideMousePointer, 4000);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent e) {
+        trackMouse(e);
+        return super.dispatchGenericMotionEvent(e);
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent e) {
+        trackMouse(e);
+        return super.dispatchTouchEvent(e);
+    }
+
     // ---------------------------------------------------------------- tuşlar
 
     @Override
