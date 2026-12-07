@@ -1,0 +1,38 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.erdem.tvweb'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.erdem.tvweb'
+        minSdk 21
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+
+    // Fixed key kept in the repo so each new build installs over the previous one.
+    signingConfigs {
+        tvweb {
+            storeFile file('tvweb.jks')
+            storePassword 'tvweb123'
+            keyAlias 'tvweb'
+            keyPassword 'tvweb123'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.tvweb
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
