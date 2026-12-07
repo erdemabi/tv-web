@@ -517,9 +517,40 @@ public class MainActivity extends Activity {
         return false;
     }
 
+    private long lastWheelNav = 0;
+
+    private void goBackPage() {
+        if (web != null && web.canGoBack()) web.goBack();
+    }
+
+    private void goForwardPage() {
+        if (web != null && web.canGoForward()) web.goForward();
+    }
+
+    /** Tekerleği sola/sağa yatırma: önceki / sonraki sayfa. Yan tuşlar (geri/ileri) da aynı işi yapar. */
+    private boolean handleWheelTilt(MotionEvent e) {
+        if (!isMouse(e)) return false;
+        int a = e.getActionMasked();
+        if (a == MotionEvent.ACTION_BUTTON_PRESS) {
+            if (e.getActionButton() == MotionEvent.BUTTON_BACK) { goBackPage(); return true; }
+            if (e.getActionButton() == MotionEvent.BUTTON_FORWARD) { goForwardPage(); return true; }
+        }
+        if (a != MotionEvent.ACTION_SCROLL) return false;
+        float h = e.getAxisValue(MotionEvent.AXIS_HSCROLL);
+        float v = e.getAxisValue(MotionEvent.AXIS_VSCROLL);
+        if (h == 0 || Math.abs(h) < Math.abs(v)) return false;
+        long now = SystemClock.uptimeMillis();
+        if (now - lastWheelNav > 700) {          // yatırınca art arda olay gelir; bir kez say
+            lastWheelNav = now;
+            if (h < 0) goBackPage(); else goForwardPage();
+        }
+        return true;
+    }
+
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent e) {
         trackMouse(e);
+        if (handleWheelTilt(e)) return true;
         if (handleRightButton(e)) return true;
         return super.dispatchGenericMotionEvent(e);
     }
@@ -558,6 +589,11 @@ public class MainActivity extends Activity {
 
         if (code == KeyEvent.KEYCODE_MENU) {
             if (action == KeyEvent.ACTION_UP) showMenu();
+            return true;
+        }
+
+        if (code == KeyEvent.KEYCODE_FORWARD) {
+            if (action == KeyEvent.ACTION_UP) goForwardPage();
             return true;
         }
 
