@@ -83,6 +83,7 @@ public class MainActivity extends Activity {
     // Sağ tuş basılıyken ve menü açıkken o sekmede gezinmeyi engelle (sayfa yerinde kalsın)
     private WebView navLockView;
     private long navLockUntil = 0;
+    private String navLockUrl;                       // sağ tuşa basıldığı andaki adres
     private boolean swallowRight = false;            // menüyü kapatan sağ tık "geri" sayılmasın
 
     // ================================================================ başlangıç
@@ -270,11 +271,14 @@ public class MainActivity extends Activity {
         menu.setClickable(true);
 
         if (link != null) {
+            final WebView src = navLockView;
+            final String srcUrl = navLockUrl;
             addMenuItem(menu, "Yeni sekmede aç", new Runnable() {
                 @Override
                 public void run() {
                     newTab(link);
                     showTabBarBriefly();
+                    keepSourcePage(src, srcUrl);
                 }
             });
         } else {
@@ -296,6 +300,26 @@ public class MainActivity extends Activity {
         root.addView(menu, lp);
         menu.bringToFront();
         ctxMenu = menu;
+    }
+
+    /** Kaynak sekme yine de linke gittiyse eski sayfasına geri döndür. */
+    private void keepSourcePage(final WebView src, final String srcUrl) {
+        if (src == null || srcUrl == null) return;
+        final boolean[] done = {false};
+        long[] delays = {300, 1000, 2500};
+        for (long d : delays) {
+            ui.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (done[0] || !tabs.contains(src)) return;
+                    String now = src.getUrl();
+                    if (now == null || now.equals(srcUrl)) return;
+                    done[0] = true;
+                    src.stopLoading();
+                    if (src.canGoBack()) src.goBack(); else src.loadUrl(srcUrl);
+                }
+            }, d);
+        }
     }
 
     private void addMenuItem(LinearLayout menu, String text, final Runnable action) {
@@ -323,6 +347,7 @@ public class MainActivity extends Activity {
         }
         if (!rightHeld && navLockUntil > 0) {
             navLockUntil = SystemClock.uptimeMillis() + 800;   // geç gelen tıklamalar da yutulsun
+            if (navLockView != null) navLockView.evaluateJavascript("window.__tvBlockNav=Date.now()+800", null);
         }
     }
 
@@ -489,6 +514,8 @@ public class MainActivity extends Activity {
         rightLongFired = false;
         navLockView = web;
         navLockUntil = SystemClock.uptimeMillis() + 60000;
+        navLockUrl = web != null ? web.getUrl() : null;
+        if (web != null) web.evaluateJavascript("window.__tvBlockNav=Date.now()+60000", null);
         ui.postDelayed(rightLongPress, RIGHT_HOLD_MS);
     }
 
@@ -498,6 +525,7 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(rightLongPress);
         if (!rightLongFired) {
             navLockUntil = 0;
+            if (navLockView != null) navLockView.evaluateJavascript("window.__tvBlockNav=0", null);
             handleBack();                    // kısa sağ tık eskisi gibi "geri"
         }
     }

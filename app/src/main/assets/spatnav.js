@@ -2,6 +2,17 @@
   if (window.__tvnav) return;
   window.__tvnav = true;
 
+  // While the app's right-click menu is open, swallow clicks so this page stays put.
+  ['click', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'auxclick', 'contextmenu', 'touchstart', 'touchend']
+    .forEach(function (type) {
+      window.addEventListener(type, function (e) {
+        if (window.__tvBlockNav && Date.now() < window.__tvBlockNav) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+      }, true);
+    });
+
   var style = document.createElement('style');
   style.textContent =
     '.__tvf{outline:4px solid #ffcc00 !important;outline-offset:2px !important;' +
